@@ -190,8 +190,8 @@ Zotes runs CLI-managed on dev-vm from `~/projects/zotes` (command `zotes`, symli
     zotes mode [dev|prod]    show or switch the saved mode (default prod)
     zotes stop | restart
     zotes status             service, mode, db, web process and URL
-    zotes logs [n]           tail web logs (journalctl when boot service active)
-    zotes db [start|stop|status|logs [n]]   manage the Postgres container
+    zotes logs [-f|--follow] [n]  tail or follow web logs (journalctl when boot service active)
+    zotes db [start|stop|status|logs [-f] [n]]   manage the Postgres container
     zotes enable | disable   optional systemd boot service (off by default)
     zotes help
 

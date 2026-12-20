@@ -410,12 +410,15 @@ def db_cmd(argv):
         result = subprocess.run(["docker", "compose", "ps"], cwd=str(ROOT))
         return result.returncode
     if action == "logs":
+        args = [a for a in argv[1:] if a not in ("-f", "--follow")]
+        follow = len(args) != len(argv) - 1
         try:
-            n = argv[1] if len(argv) > 1 else "100"
+            n = args[0] if args else "100"
             int(n)
         except ValueError:
-            die("usage: zotes db logs [lines]")
-        subprocess.run(["docker", "compose", "logs", "--tail", n, "db"], cwd=str(ROOT))
+            die("usage: zotes db logs [-f|--follow] [lines]")
+        cmd = ["docker", "compose", "logs"] + (["-f"] if follow else []) + ["--tail", n, "db"]
+        subprocess.run(cmd, cwd=str(ROOT))
         return 0
     die("unknown db action (use start|stop|status|logs)")
 
@@ -502,15 +505,23 @@ def status():
 
 
 def logs_cmd(argv):
+    args = [a for a in argv if a not in ("-f", "--follow")]
+    follow = len(args) != len(argv)
     try:
-        lines = int(argv[0]) if argv else 50
+        lines = int(args[0]) if args else 50
     except ValueError:
-        die("usage: zotes logs [lines]")
+        die("usage: zotes logs [-f|--follow] [lines]")
     if use_systemd() and service_active():
-        subprocess.run(_with_sudo(["journalctl", "-u", SERVICE_NAME, "-n", str(lines), "--no-pager", "-o", "cat"]))
+        cmd = ["journalctl", "-u", SERVICE_NAME, "-n", str(lines), "--no-pager", "-o", "cat"]
+        if follow:
+            cmd.insert(1, "-f")
+        subprocess.run(_with_sudo(cmd))
         return 0
     print(f"--- web ({WEB_LOG}) ---")
-    tail_log(WEB_LOG, lines)
+    if follow:
+        subprocess.run(["tail", "-n", str(lines), "-F", str(WEB_LOG)])
+    else:
+        tail_log(WEB_LOG, lines)
     return 0
 
 
@@ -524,8 +535,8 @@ def help_text():
     print("  stop               stop the web app")
     print("  restart            stop, then start")
     print("  status             show service state, saved mode, running processes, and URL")
-    print("  logs [n]           tail web logs (or journalctl when boot service is active)")
-    print("  db [start|stop|status|logs [n]]  manage the Postgres container (docker compose)")
+    print("  logs [-f|--follow] [n]  tail or follow web logs (journalctl when boot service active)")
+    print("  db [start|stop|status|logs [-f] [n]]  manage the Postgres container (docker compose)")
     print("  enable             install + enable the systemd boot service (starts on reboot)")
     print("  disable            disable the boot service and stop it (back to CLI-managed)")
     print("  help               this message")
