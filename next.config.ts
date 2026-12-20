@@ -2,7 +2,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   trailingSlash: false,
-  allowedDevOrigins: ["zotes.local"],
+  allowedDevOrigins: ["zotes.local", "zotes.vm"],
   async headers() {
     return [
       {
