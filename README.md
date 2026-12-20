@@ -180,6 +180,23 @@ Full reference - authentication, payload schema, duplicate/update behaviour,
 curl examples, and a ready-to-adapt client snippet - is in
 [docs/webhooks.md](docs/webhooks.md).
 
+## CLI-managed deployment (dev-vm)
+
+Zotes runs CLI-managed on dev-vm from `~/projects/zotes` (command `zotes`, symlinked into `~/.local/bin` by `./setup.sh`). The local Postgres container `zotes-postgres` (port 54922, volume `zotes_pgdata`) is started by the CLI.
+
+    zotes start              start Postgres + web app (:3600) in the saved mode
+    zotes dev                switch web app to dev mode (Next dev + HMR)
+    zotes prod               switch web app to prod mode (build + Next start)
+    zotes mode [dev|prod]    show or switch the saved mode (default prod)
+    zotes stop | restart
+    zotes status             service, mode, db, web process and URL
+    zotes logs [n]           tail web logs (journalctl when boot service active)
+    zotes db [start|stop|status|logs [n]]   manage the Postgres container
+    zotes enable | disable   optional systemd boot service (off by default)
+    zotes help
+
+`./setup.sh` installs dependencies, generates the Prisma client, and links the CLI. First run `zotes start` with a populated `.env` (see `.env.example`). The app listens on `127.0.0.1:3600`; Caddy fronts it as `https://zotes.vm`.
+
 ## Roadmap
 
 - [ ] Theme toggle (dark mode styles are already in place)

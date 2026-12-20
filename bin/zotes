@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""zotes - start/stop the Zotes Next.js app and its Postgres container."""
+import getpass
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LOG_DIR = ROOT / "logs"
+RUN_DIR = LOG_DIR / "run"
+WEB_PORT = int(os.environ.get("ZOTES_PORT", "3600"))
+WEB_HOST = os.environ.get("ZOTES_HOST", "127.0.0.1")
+WEB_URL = f"http://{WEB_HOST if WEB_HOST not in ('0.0.0.0', '::') else '127.0.0.1'}:{WEB_PORT}"
+WEB_HEALTH = f"http://127.0.0.1:{WEB_PORT}/"
+WEB_LOG = LOG_DIR / "web.log"
+WEB_PID = RUN_DIR / "web.pid"
+MODE_FILE = RUN_DIR / "mode"
+MODES = ("dev", "prod")
+DEFAULT_MODE = "prod"
+SERVICE_NAME = "zotes.service"
+SYSTEMD_FILE = Path("/etc/systemd/system") / SERVICE_NAME
+SERVICE_RUN = os.environ.get("ZOTES_SERVICE_RUN") == "1"
+
+
+def log(msg):
+    print(f"[zotes] {msg}", flush=True)
+
+
+def die(msg):
+    print(f"[zotes] {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def _augment_path():
+    """Make the nvm node/npm available even from a bare shell."""
+    parts = []
+    local_bin = Path.home() / ".local" / "bin"
+    if local_bin.is_dir():
+        parts.append(str(local_bin))
+    nvm = Path.home() / ".nvm" / "versions" / "node"
+    if nvm.is_dir():
+        versions = []
+        for p in nvm.iterdir():
+            if p.is_dir():
+                key = tuple(int(x) if x.isdigit() else x
+                            for x in re.split(r"(\d+)", p.name))
+                versions.append((key, p))
+        chosen = None
+        try:
+            want = (ROOT / ".nvmrc").read_text().strip().lstrip("v")
+            want_major = want.split(".")[0]
+            for _key, _path in versions:
+                if _path.name.lstrip("v").split(".")[0] == want_major:
+                    chosen = _path
+                    break
+        except OSError:
+            pass
+        if chosen is None and versions:
+            chosen = sorted(versions, key=lambda item: item[0])[-1][1]
+        if chosen is not None:
+            node_bin = chosen / "bin"
+            if node_bin.is_dir():
+                parts.append(str(node_bin))
+    if parts:
+        os.environ["PATH"] = os.pathsep.join(parts + [os.environ.get("PATH", "")])
+
+
+def read_mode():
+    try:
+        mode = MODE_FILE.read_text().strip().lower()
+    except OSError:
+        return DEFAULT_MODE
+    return mode if mode in MODES else DEFAULT_MODE
+
+
+def write_mode(mode):
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    MODE_FILE.write_text(f"{mode}\n")
+
+
+def systemd_available():
+    return Path("/run/systemd/system").is_dir() and shutil.which("systemctl") is not None
+
+
+def service_enabled():
+    if not systemd_available():
+        return False
+    return subprocess.run(
+        ["systemctl", "is-enabled", "--quiet", SERVICE_NAME], capture_output=True
+    ).returncode == 0
+
+
+def service_active():
+    if not systemd_available():
+        return False
+    return subprocess.run(
+        ["systemctl", "is-active", "--quiet", SERVICE_NAME], capture_output=True
+    ).returncode == 0
+
+
+def use_systemd():
+    return (not SERVICE_RUN) and service_enabled()
+
+
+def _with_sudo(cmd):
+    if os.geteuid() == 0:
+        return cmd
+    if not shutil.which("sudo"):
+        die("sudo is required to manage the boot service")
+    return ["sudo", "-n", *cmd]
+
+
+def _run_systemctl(*args, check=False):
+    if not systemd_available():
+        die("systemd is not available on this machine")
+    result = subprocess.run(_with_sudo(["systemctl", *args]))
+    if check and result.returncode != 0:
+        die(f"systemctl {' '.join(args)} failed")
+    return result.returncode
+
+
+def _service_user():
+    return os.environ.get("SUDO_USER") or getpass.getuser()
+
+
+def _write_root_file(path, content):
+    if os.geteuid() == 0:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        return
+    if not shutil.which("sudo"):
+        die("sudo is required to install the boot service")
+    result = subprocess.run(
+        ["sudo", "-n", "tee", str(path)],
+        input=content, text=True, capture_output=True,
+    )
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout or "").strip()
+        die(f"could not write {path}: {message}")
+
+
+def npm_cmd():
+    if shutil.which("npm"):
+        return ["npm"]
+    die("npm not found - run ./setup.sh first")
+
+
+def _node_next():
+    node = shutil.which("node")
+    if not node:
+        die("node not found - run ./setup.sh first")
+    next_bin = ROOT / "node_modules" / "next" / "dist" / "bin" / "next"
+    if not next_bin.exists():
+        die("dependencies not found - run ./setup.sh first")
+    return node, next_bin
+
+
+def _unit_text(mode=None):
+    node, next_bin = _node_next()
+    mode = mode or read_mode()
+    if mode == "dev":
+        web_exec = f"{node} {next_bin} dev -p {WEB_PORT} -H {WEB_HOST}"
+        node_env = "development"
+    else:
+        web_exec = f"{node} {next_bin} start -p {WEB_PORT} -H {WEB_HOST}"
+        node_env = "production"
+    return f"""[Unit]
+Description=Zotes Next.js site ({mode})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={_service_user()}
+WorkingDirectory={ROOT}
+ExecStartPre=/usr/bin/env docker compose -f {ROOT}/docker-compose.yml up -d --wait
+Environment=NODE_ENV={node_env}
+ExecStart={web_exec}
+Restart=on-failure
+RestartSec=5
+SuccessExitStatus=143
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def enable_service():
+    if not systemd_available():
+        die("systemd is not available on this machine")
+    if not service_enabled():
+        stop_all()
+    _write_root_file(SYSTEMD_FILE, _unit_text())
+    _run_systemctl("daemon-reload", check=True)
+    _run_systemctl("enable", SERVICE_NAME, check=True)
+    _run_systemctl("start", SERVICE_NAME, check=True)
+    log(f"boot service enabled: {SERVICE_NAME} (starts on every machine restart)")
+    log("use 'zotes disable' to turn the boot service off and stop the app")
+    return True
+
+
+def disable_service():
+    if not systemd_available():
+        die("systemd is not available on this machine")
+    if not SYSTEMD_FILE.exists() and not service_enabled() and not service_active():
+        log("boot service is not installed")
+        return True
+    _run_systemctl("disable", "--now", SERVICE_NAME, check=True)
+    log(f"boot service disabled: {SERVICE_NAME} (back to CLI-managed mode)")
+    return True
+
+
+def service_state_text():
+    if not systemd_available():
+        return "unavailable (no systemd; CLI-managed)"
+    if not SYSTEMD_FILE.exists() and not service_enabled() and not service_active():
+        return "not installed (CLI-managed)"
+    enabled = "enabled" if service_enabled() else "disabled"
+    active = "active" if service_active() else "stopped"
+    return f"{enabled}, {active} ({SERVICE_NAME})"
+
+
+def http_ok(url, timeout=3.0):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return 200 <= resp.status < 400
+    except Exception:
+        return False
+
+
+def web_healthy():
+    return http_ok(WEB_HEALTH)
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def read_pid(path):
+    try:
+        pid = int(path.read_text().strip())
+    except Exception:
+        return None
+    return pid if pid > 0 else None
+
+
+def write_pid(path, pid):
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{pid}\n")
+
+
+def cleanup_pid(path):
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def listening_pids(port):
+    pids = set()
+    if shutil.which("lsof"):
+        try:
+            out = subprocess.run(
+                ["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
+                capture_output=True, text=True, timeout=5).stdout
+            pids.update(int(x) for x in out.split() if x.isdigit())
+        except Exception:
+            pass
+    if not pids and shutil.which("ss"):
+        try:
+            out = subprocess.run(
+                ["ss", "-ltnp", f"sport = :{port}"],
+                capture_output=True, text=True, timeout=5).stdout
+            pids.update(int(x) for x in re.findall(r"pid=(\d+)", out))
+        except Exception:
+            pass
+    return {p for p in pids if p > 1 and p != os.getpid()}
+
+
+def current_pids():
+    pids = set()
+    pid = read_pid(WEB_PID)
+    if pid and pid_alive(pid):
+        pids.add(pid)
+    if web_healthy():
+        pids.update(listening_pids(WEB_PORT))
+    return pids
+
+
+def tail_log(path, n=20):
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return
+    for line in lines[-n:]:
+        print(f"    {line}")
+
+
+def spawn(cmd, cwd, log_path, pid_path, extra_env=None):
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    with open(log_path, "ab") as logf:
+        proc = subprocess.Popen(
+            cmd, cwd=str(cwd), stdin=subprocess.DEVNULL,
+            stdout=logf, stderr=subprocess.STDOUT,
+            start_new_session=True, env=env,
+        )
+    write_pid(pid_path, proc.pid)
+    return proc
+
+
+def wait_for(health, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if health():
+            return True
+        time.sleep(0.5)
+    return health()
+
+
+def _terminate(pid, sig):
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop_web():
+    pids = current_pids()
+    if not pids:
+        cleanup_pid(WEB_PID)
+        log("web not running")
+        return
+    log(f"stopping web (pid {', '.join(str(p) for p in sorted(pids))})...")
+    for pid in pids:
+        _terminate(pid, signal.SIGTERM)
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if not any(pid_alive(p) for p in pids) and not web_healthy():
+            break
+        time.sleep(0.25)
+    remaining = {p for p in pids if pid_alive(p)}
+    if remaining:
+        for pid in remaining:
+            _terminate(pid, signal.SIGKILL)
+        time.sleep(0.5)
+    cleanup_pid(WEB_PID)
+    if web_healthy():
+        log(f"web still responding on port {WEB_PORT}")
+    else:
+        log("web stopped")
+
+
+def ensure_deps():
+    if not (ROOT / "node_modules").is_dir():
+        log("installing dependencies (first run)...")
+        result = subprocess.run([*npm_cmd(), "ci"], cwd=ROOT)
+        if result.returncode != 0:
+            die("dependency install failed - run ./setup.sh first")
+
+
+def build_web():
+    log("building web app (production)...")
+    result = subprocess.run([*npm_cmd(), "run", "build"], cwd=ROOT)
+    if result.returncode != 0:
+        die("web build failed")
+
+
+def ensure_db():
+    """Start the local Postgres container (docker compose) if present."""
+    if not (ROOT / "docker-compose.yml").exists():
+        return True
+    if not shutil.which("docker"):
+        die("docker not found - needed for the zotes Postgres container")
+    result = subprocess.run(["docker", "compose", "up", "-d", "--wait"], cwd=str(ROOT))
+    if result.returncode != 0:
+        die("failed to start zotes Postgres (docker compose up -d --wait)")
+    return True
+
+
+def db_cmd(argv):
+    action = argv[0] if argv else "status"
+    if not shutil.which("docker"):
+        die("docker not found")
+    if action == "start":
+        ensure_db()
+        log("db up (zotes-postgres :54922)")
+        return 0
+    if action == "stop":
+        result = subprocess.run(["docker", "compose", "down"], cwd=str(ROOT))
+        if result.returncode != 0:
+            die("docker compose down failed")
+        log("db stopped (volume zotes_pgdata kept)")
+        return 0
+    if action == "status":
+        result = subprocess.run(["docker", "compose", "ps"], cwd=str(ROOT))
+        return result.returncode
+    if action == "logs":
+        try:
+            n = argv[1] if len(argv) > 1 else "100"
+            int(n)
+        except ValueError:
+            die("usage: zotes db logs [lines]")
+        subprocess.run(["docker", "compose", "logs", "--tail", n, "db"], cwd=str(ROOT))
+        return 0
+    die("unknown db action (use start|stop|status|logs)")
+
+
+def start_web(mode=None):
+    mode = mode or read_mode()
+    ensure_db()
+    if web_healthy():
+        log(f"web already up (:{WEB_PORT})")
+        return True
+    ensure_deps()
+    if mode == "prod" and not (ROOT / ".next" / "BUILD_ID").exists():
+        build_web()
+    node, next_bin = _node_next()
+    if mode == "dev":
+        cmd = [node, str(next_bin), "dev", "-p", str(WEB_PORT), "-H", WEB_HOST]
+        wait_seconds = 60
+        env = {"NODE_ENV": "development"}
+    else:
+        cmd = [node, str(next_bin), "start", "-p", str(WEB_PORT), "-H", WEB_HOST]
+        wait_seconds = 30
+        env = {"NODE_ENV": "production"}
+    log(f"starting web in {mode} mode on {WEB_HOST}:{WEB_PORT}...")
+    spawn(cmd, ROOT, WEB_LOG, WEB_PID, env)
+    if wait_for(web_healthy, wait_seconds):
+        log(f"web up ({WEB_URL}) [{mode}]")
+        return True
+    print(f"[zotes] web failed to start - see {WEB_LOG}", file=sys.stderr)
+    tail_log(WEB_LOG)
+    pid = read_pid(WEB_PID)
+    if pid and pid_alive(pid):
+        _terminate(pid, signal.SIGTERM)
+    cleanup_pid(WEB_PID)
+    return False
+
+
+def stop_all():
+    stop_web()
+
+
+def switch_mode(mode):
+    if mode not in MODES:
+        die(f"unknown mode {mode!r} (expected dev or prod)")
+    log(f"switching web to {mode} mode...")
+    if use_systemd():
+        write_mode(mode)
+        if mode == "prod":
+            build_web()
+        _write_root_file(SYSTEMD_FILE, _unit_text(mode))
+        _run_systemctl("daemon-reload", check=True)
+        _run_systemctl("restart", SERVICE_NAME, check=True)
+        log(f"web mode: {mode} (via systemd)")
+        return True
+    stop_web()
+    if mode == "prod":
+        build_web()
+    write_mode(mode)
+    if not start_web(mode):
+        return False
+    log(f"web mode: {mode}")
+    log(f"  web  {WEB_URL}")
+    return True
+
+
+def status():
+    print(f"service    {service_state_text()}")
+    mode = read_mode()
+    detail = "Next dev + HMR" if mode == "dev" else "Next production build"
+    print(f"mode       {mode}  ({detail})")
+    db_ok = shutil.which("docker") is not None and subprocess.run(["docker", "exec", "zotes-postgres", "pg_isready", "-U", "postgres"], capture_output=True).returncode == 0
+    db_state = "running" if db_ok else "stopped"
+    print(f"db         {db_state}  zotes-postgres (:54922)")
+    ok = web_healthy()
+    if ok:
+        pid = read_pid(WEB_PID)
+        if not (pid and pid_alive(pid)):
+            pids = listening_pids(WEB_PORT)
+            pid = min(pids) if len(pids) == 1 else None
+        extra = f"  pid {pid}" if pid else ""
+        print(f"web        running{extra}  {WEB_URL}")
+    else:
+        print("web        stopped")
+    return 0 if ok else 1
+
+
+def logs_cmd(argv):
+    try:
+        lines = int(argv[0]) if argv else 50
+    except ValueError:
+        die("usage: zotes logs [lines]")
+    if use_systemd() and service_active():
+        subprocess.run(_with_sudo(["journalctl", "-u", SERVICE_NAME, "-n", str(lines), "--no-pager", "-o", "cat"]))
+        return 0
+    print(f"--- web ({WEB_LOG}) ---")
+    tail_log(WEB_LOG, lines)
+    return 0
+
+
+def help_text():
+    print("usage: zotes <command>")
+    print()
+    print("  start              start web app (:3600) in the saved mode")
+    print("  dev                switch web app to dev mode (Next dev + HMR; higher memory)")
+    print("  prod               switch web app to prod mode (build + Next start; lower memory)")
+    print("  mode [dev|prod]    show the saved web mode, or switch it")
+    print("  stop               stop the web app")
+    print("  restart            stop, then start")
+    print("  status             show service state, saved mode, running processes, and URL")
+    print("  logs [n]           tail web logs (or journalctl when boot service is active)")
+    print("  db [start|stop|status|logs [n]]  manage the Postgres container (docker compose)")
+    print("  enable             install + enable the systemd boot service (starts on reboot)")
+    print("  disable            disable the boot service and stop it (back to CLI-managed)")
+    print("  help               this message")
+    print()
+    print("The app is CLI-managed by default and does NOT start on reboot. enable/disable")
+    print("toggles /etc/systemd/system/zotes.service. When enabled, start/stop/restart")
+    print("delegate to systemctl; when disabled they manage a local background process")
+    print("and PID file under logs/run/.")
+    print("Mode is saved in logs/run/mode (default: prod). dev/prod restart only the web app;")
+    print("start/restart reuse the saved mode.")
+    print()
+    print("Install the command once with ./setup.sh from the repo root.")
+
+
+def main(argv):
+    _augment_path()
+    if not argv or argv[0] in ("help", "-h", "--help", "?"):
+        help_text()
+        return 0
+    cmd = argv[0]
+    if cmd == "start":
+        if use_systemd():
+            return _run_systemctl("start", SERVICE_NAME)
+        return 0 if start_web() else 1
+    if cmd == "stop":
+        if use_systemd():
+            return _run_systemctl("stop", SERVICE_NAME)
+        stop_all()
+        return 0
+    if cmd == "restart":
+        if use_systemd():
+            return _run_systemctl("restart", SERVICE_NAME)
+        stop_all()
+        return 0 if start_web() else 1
+    if cmd == "status":
+        return status()
+    if cmd in ("dev", "prod"):
+        return 0 if switch_mode(cmd) else 1
+    if cmd == "mode":
+        if len(argv) == 1:
+            print(read_mode())
+            return 0
+        if argv[1] not in MODES:
+            die(f"unknown mode {argv[1]!r} (expected dev or prod)")
+        return 0 if switch_mode(argv[1]) else 1
+    if cmd == "logs":
+        return logs_cmd(argv[1:])
+    if cmd == "db":
+        return db_cmd(argv[1:])
+    if cmd == "enable":
+        return 0 if enable_service() else 1
+    if cmd == "disable":
+        return 0 if disable_service() else 1
+    print(f"zotes: unknown command {cmd!r}", file=sys.stderr)
+    print("run 'zotes help' for commands and options", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
