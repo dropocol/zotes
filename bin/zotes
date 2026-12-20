@@ -146,30 +146,44 @@ def _write_root_file(path, content):
 
 
 def npm_cmd():
-    if shutil.which("npm"):
-        return ["npm"]
+    npm = shutil.which("npm")
+    if npm:
+        return [npm]
     die("npm not found - run ./setup.sh first")
 
 
-def _node_next():
-    node = shutil.which("node")
-    if not node:
-        die("node not found - run ./setup.sh first")
-    next_bin = ROOT / "node_modules" / "next" / "dist" / "bin" / "next"
-    if not next_bin.exists():
-        die("dependencies not found - run ./setup.sh first")
-    return node, next_bin
+def _web_command(mode):
+    """Build the npm-script command and environment for the web app."""
+    npm = npm_cmd()
+    if mode == "dev":
+        # package.json's dev script already selects port 3600; only pass -p
+        # when ZOTES_PORT overrides it (the later CLI flag wins).
+        cmd = [*npm, "run", "dev", "--", "-H", WEB_HOST]
+        if WEB_PORT != 3600:
+            cmd += ["-p", str(WEB_PORT)]
+        env = {"PORT": str(WEB_PORT), "NODE_ENV": "development"}
+    else:
+        cmd = [*npm, "start", "--", "-H", WEB_HOST]
+        env = {"PORT": str(WEB_PORT), "NODE_ENV": "production"}
+    return cmd, env
+
+
+def _service_path(npm):
+    parts = [str(Path(npm).parent)]
+    local_bin = Path.home() / ".local" / "bin"
+    if local_bin.is_dir():
+        parts.append(str(local_bin))
+    parts += ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+    return os.pathsep.join(parts)
 
 
 def _unit_text(mode=None):
-    node, next_bin = _node_next()
+    npm = npm_cmd()[0]
     mode = mode or read_mode()
-    if mode == "dev":
-        web_exec = f"{node} {next_bin} dev -p {WEB_PORT} -H {WEB_HOST}"
-        node_env = "development"
-    else:
-        web_exec = f"{node} {next_bin} start -p {WEB_PORT} -H {WEB_HOST}"
-        node_env = "production"
+    cmd, env = _web_command(mode)
+    web_exec = " ".join(cmd)
+    node_env = env["NODE_ENV"]
+    service_path = _service_path(npm)
     return f"""[Unit]
 Description=Zotes Next.js site ({mode})
 After=network-online.target
@@ -178,8 +192,10 @@ Wants=network-online.target
 [Service]
 User={_service_user()}
 WorkingDirectory={ROOT}
-ExecStartPre=/usr/bin/env docker compose -f {ROOT}/docker-compose.yml up -d --wait
+Environment=PATH={service_path}
+Environment=PORT={WEB_PORT}
 Environment=NODE_ENV={node_env}
+ExecStartPre=/usr/bin/env docker compose -f {ROOT}/docker-compose.yml up -d --wait
 ExecStart={web_exec}
 Restart=on-failure
 RestartSec=5
@@ -334,7 +350,10 @@ def wait_for(health, timeout):
 
 def _terminate(pid, sig):
     try:
-        os.kill(pid, sig)
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
     except (ProcessLookupError, PermissionError):
         pass
 
@@ -436,15 +455,8 @@ def start_web(mode=None):
     ensure_deps()
     if mode == "prod" and not (ROOT / ".next" / "BUILD_ID").exists():
         build_web()
-    node, next_bin = _node_next()
-    if mode == "dev":
-        cmd = [node, str(next_bin), "dev", "-p", str(WEB_PORT), "-H", WEB_HOST]
-        wait_seconds = 60
-        env = {"NODE_ENV": "development"}
-    else:
-        cmd = [node, str(next_bin), "start", "-p", str(WEB_PORT), "-H", WEB_HOST]
-        wait_seconds = 30
-        env = {"NODE_ENV": "production"}
+    cmd, env = _web_command(mode)
+    wait_seconds = 60 if mode == "dev" else 30
     log(f"starting web in {mode} mode on {WEB_HOST}:{WEB_PORT}...")
     spawn(cmd, ROOT, WEB_LOG, WEB_PID, env)
     if wait_for(web_healthy, wait_seconds):
