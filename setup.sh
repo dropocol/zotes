@@ -15,6 +15,16 @@ case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) export PATH="$HOME/.local/bin:$PATH" ;;
 esac
+# Prefer the Node major requested by .nvmrc when it is installed via nvm.
+if [ -f "$ROOT/.nvmrc" ] && [ -d "$HOME/.nvm/versions/node" ]; then
+  want_major="$(sed 's/^v//' "$ROOT/.nvmrc" | cut -d. -f1)"
+  for d in "$HOME"/.nvm/versions/node/v${want_major}.*; do
+    if [ -d "$d/bin" ]; then
+      export PATH="$d/bin:$PATH"
+      break
+    fi
+  done
+fi
 if ! command -v node >/dev/null 2>&1 && [ -d "$HOME/.nvm/versions/node" ]; then
   node_bin="$(ls -1d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1 || true)"
   if [ -n "${node_bin:-}" ] && [ -d "$node_bin" ]; then
