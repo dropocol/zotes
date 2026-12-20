@@ -418,7 +418,11 @@ def db_cmd(argv):
         except ValueError:
             die("usage: zotes db logs [-f|--follow] [lines]")
         cmd = ["docker", "compose", "logs"] + (["-f"] if follow else []) + ["--tail", n, "db"]
-        subprocess.run(cmd, cwd=str(ROOT))
+        try:
+            subprocess.run(cmd, cwd=str(ROOT))
+        except KeyboardInterrupt:
+            print()
+            return 0
         return 0
     die("unknown db action (use start|stop|status|logs)")
 
@@ -515,11 +519,20 @@ def logs_cmd(argv):
         cmd = ["journalctl", "-u", SERVICE_NAME, "-n", str(lines), "--no-pager", "-o", "cat"]
         if follow:
             cmd.insert(1, "-f")
-        subprocess.run(_with_sudo(cmd))
+        try:
+            subprocess.run(_with_sudo(cmd))
+        except KeyboardInterrupt:
+            print()
+            return 0
         return 0
     print(f"--- web ({WEB_LOG}) ---")
     if follow:
-        subprocess.run(["tail", "-n", str(lines), "-F", str(WEB_LOG)])
+        print("    (following; Ctrl-C to stop)")
+        try:
+            subprocess.run(["tail", "-n", str(lines), "-F", str(WEB_LOG)])
+        except KeyboardInterrupt:
+            print()
+            return 0
     else:
         tail_log(WEB_LOG, lines)
     return 0
