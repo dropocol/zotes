@@ -197,6 +197,8 @@ Zotes runs CLI-managed on dev-vm from `~/projects/zotes` (command `zotes`, symli
 
 `./setup.sh` installs dependencies, generates the Prisma client, and links the CLI. First run `zotes start` with a populated `.env` (see `.env.example`). The app listens on `127.0.0.1:3600`; Caddy fronts it as `https://zotes.vm`.
 
+**Next.js dev origin:** `zotes.vm` (alongside `zotes.local`) is in `allowedDevOrigins` in `next.config.ts` so `next dev` resources/HMR load through Caddy; add any new dev hostname there and restart the dev server. Production is unaffected.
+
 ## Roadmap
 
 - [ ] Theme toggle (dark mode styles are already in place)
