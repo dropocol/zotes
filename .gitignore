@@ -49,3 +49,6 @@ next-env.d.ts
 /prisma/cache
 backups
 /logs/
+
+__pycache__/
+*.pyc
